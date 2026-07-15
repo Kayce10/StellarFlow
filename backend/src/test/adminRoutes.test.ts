@@ -1,0 +1,318 @@
+import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest'
+import express, { Express } from 'express'
+import request from 'supertest'
+import { Keypair } from '@stellar/stellar-sdk'
+import { mkdirSync, rmSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { issuerMetadataService } from '../services/issuerMetadataService.js'
+
+function makeAdminHeaders(kp: Keypair) {
+    const msg = Date.now().toString()
+    const sig = kp.sign(Buffer.from(msg, 'utf8')).toString('base64')
+    return {
+        'x-public-key': kp.publicKey(),
+        'x-message': msg,
+        'x-signature': sig,
+    }
+}
+
+// ─── No ADMIN_PUBLIC_KEYS configured ─────────────────────────────────────────
+
+describe('Admin routes – no ADMIN_PUBLIC_KEYS configured', () => {
+    it('returns 503 on any admin route when keys are not set', async () => {
+        vi.stubEnv('ADMIN_PUBLIC_KEYS', '')
+        vi.resetModules()
+        const { requireAdmin } = await import('../middleware/auth.js')
+        const app = express()
+        app.get('/test', requireAdmin, (_req, res) => res.json({ ok: true }))
+        const res = await request(app).get('/test')
+        expect(res.status).toBe(503)
+        vi.unstubAllEnvs()
+    })
+})
+
+// ─── Auth protection on admin asset + metrics routes ─────────────────────────
+
+describe('Admin routes – unauthenticated, non-admin, and admin access', () => {
+    let app: Express
+    let adminKp: Keypair
+    let nonAdminKp: Keypair
+    let testDbPath: string
+
+    beforeAll(async () => {
+        adminKp = Keypair.random()
+        nonAdminKp = Keypair.random()
+        vi.stubEnv('ADMIN_PUBLIC_KEYS', adminKp.publicKey())
+        vi.resetModules()
+
+        const testDir = join(tmpdir(), `admin-routes-test-${Date.now()}`)
+        mkdirSync(testDir, { recursive: true })
+        testDbPath = join(testDir, 'test.db')
+        process.env.DB_PATH = testDbPath
+
+        const { portfolioRouter } = await import('../api/routes.js')
+        app = express()
+        app.use(express.json())
+        app.set('trust proxy', 1)
+        app.use('/api', portfolioRouter)
+    })
+
+    afterAll(() => {
+        vi.unstubAllEnvs()
+        if (existsSync(testDbPath)) {
+            try { rmSync(testDbPath, { force: true }) } catch { /* ignore */ }
+        }
+        delete process.env.DB_PATH
+    })
+
+    // ── GET /api/admin/assets ─────────────────────────────────────────────────
+
+    describe('GET /api/admin/assets', () => {
+        it('returns 401 without admin headers', async () => {
+            const res = await request(app).get('/api/admin/assets')
+            expect(res.status).toBe(401)
+        })
+
+        it('returns 403 for a key not in ADMIN_PUBLIC_KEYS', async () => {
+            const res = await request(app)
+                .get('/api/admin/assets')
+                .set(makeAdminHeaders(nonAdminKp))
+            expect(res.status).toBe(403)
+        })
+
+        it('returns 200 for a valid admin key', async () => {
+            const res = await request(app)
+                .get('/api/admin/assets')
+                .set(makeAdminHeaders(adminKp))
+            expect(res.status).toBe(200)
+            expect(res.body.data.assets).toBeDefined()
+        })
+    })
+
+    // ── GET /api/admin/rate-limits/metrics ────────────────────────────────────
+
+    describe('GET /api/admin/rate-limits/metrics', () => {
+        it('returns 401 without admin headers', async () => {
+            const res = await request(app).get('/api/admin/rate-limits/metrics')
+            expect(res.status).toBe(401)
+        })
+
+        it('returns 403 for a key not in ADMIN_PUBLIC_KEYS', async () => {
+            const res = await request(app)
+                .get('/api/admin/rate-limits/metrics')
+                .set(makeAdminHeaders(nonAdminKp))
+            expect(res.status).toBe(403)
+        })
+
+        it('returns 200 for a valid admin key', async () => {
+            const res = await request(app)
+                .get('/api/admin/rate-limits/metrics')
+                .set(makeAdminHeaders(adminKp))
+            expect(res.status).toBe(200)
+            expect(res.body.data.metrics).toBeDefined()
+        })
+    })
+
+    // ── POST /api/admin/assets ────────────────────────────────────────────────
+
+    describe('POST /api/admin/assets', () => {
+        it('returns 401 without admin headers', async () => {
+            const res = await request(app)
+                .post('/api/admin/assets')
+                .send({ symbol: 'TST', name: 'Test' })
+            expect(res.status).toBe(401)
+        })
+
+        it('returns 403 for a key not in ADMIN_PUBLIC_KEYS', async () => {
+            const res = await request(app)
+                .post('/api/admin/assets')
+                .set(makeAdminHeaders(nonAdminKp))
+                .send({ symbol: 'TST', name: 'Test' })
+            expect(res.status).toBe(403)
+        })
+
+        it('passes auth check for a valid admin key', async () => {
+            const res = await request(app)
+                .post('/api/admin/assets')
+                .set({ ...makeAdminHeaders(adminKp), 'Idempotency-Key': `admin-add-${Date.now()}` })
+                .send({ symbol: 'ADMTEST', name: 'Admin Test Asset' })
+            expect([201, 400, 409]).toContain(res.status) // auth passed, business logic decides outcome
+        })
+
+        it('creates an asset with issuer metadata if issuerAccount is provided', async () => {
+            const mockMetadata = {
+                org_name: 'Stellar Foundation',
+                org_description: 'Stellar test network asset',
+                org_url: 'https://stellar.org'
+            }
+            const getMetadataSpy = vi
+                .spyOn(issuerMetadataService, 'getMetadata')
+                .mockResolvedValue(mockMetadata)
+
+            const symbol = 'META'
+            const res = await request(app)
+                .post('/api/admin/assets')
+                .set({ ...makeAdminHeaders(adminKp), 'Idempotency-Key': `admin-add-meta-${Date.now()}` })
+                .send({
+                    symbol,
+                    name: 'Metadata Asset',
+                    issuerAccount: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5'
+                })
+
+            expect(res.status).toBe(201)
+            expect(getMetadataSpy).toHaveBeenCalledWith('GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5')
+            expect(res.body.success).toBe(true)
+            expect(res.body.data.asset.issuerMetadata).toEqual(mockMetadata)
+        })
+    })
+
+    // ── DELETE /api/admin/assets/:symbol ─────────────────────────────────────
+
+    describe('DELETE /api/admin/assets/:symbol', () => {
+        it('returns 401 without admin headers', async () => {
+            const res = await request(app).delete('/api/admin/assets/ADMTEST')
+            expect(res.status).toBe(401)
+        })
+
+        it('returns 403 for a key not in ADMIN_PUBLIC_KEYS', async () => {
+            const res = await request(app)
+                .delete('/api/admin/assets/ADMTEST')
+                .set(makeAdminHeaders(nonAdminKp))
+            expect(res.status).toBe(403)
+        })
+
+        it('passes auth check for a valid admin key', async () => {
+            const res = await request(app)
+                .delete('/api/admin/assets/ADMTEST')
+                .set(makeAdminHeaders(adminKp))
+            expect([200, 404]).toContain(res.status) // auth passed, business logic decides outcome
+        })
+    })
+
+    // ── PATCH /api/admin/assets/:symbol ──────────────────────────────────────
+
+    describe('PATCH /api/admin/assets/:symbol', () => {
+        it('returns 401 without admin headers', async () => {
+            const res = await request(app)
+                .patch('/api/admin/assets/XLM')
+                .send({ enabled: true })
+            expect(res.status).toBe(401)
+        })
+
+        it('returns 403 for a key not in ADMIN_PUBLIC_KEYS', async () => {
+            const res = await request(app)
+                .patch('/api/admin/assets/XLM')
+                .set(makeAdminHeaders(nonAdminKp))
+                .send({ enabled: true })
+            expect(res.status).toBe(403)
+        })
+
+        it('passes auth check for a valid admin key', async () => {
+            const res = await request(app)
+                .patch('/api/admin/assets/XLM')
+                .set({ ...makeAdminHeaders(adminKp), 'Idempotency-Key': `admin-patch-${Date.now()}` })
+                .send({ enabled: true })
+            expect([200, 404]).toContain(res.status) // auth passed, business logic decides outcome
+        })
+    })
+
+    // ── POST /api/admin/db/explain ─────────────────────────────────────────────
+
+    describe('POST /api/admin/db/explain', () => {
+        it('returns 401 without admin headers', async () => {
+            const res = await request(app)
+                .post('/api/admin/db/explain')
+                .send({ queryId: 'get_all_portfolios' })
+            expect(res.status).toBe(401)
+        })
+
+        it('returns 403 for a key not in ADMIN_PUBLIC_KEYS', async () => {
+            const res = await request(app)
+                .post('/api/admin/db/explain')
+                .set(makeAdminHeaders(nonAdminKp))
+                .send({ queryId: 'get_all_portfolios' })
+            expect(res.status).toBe(403)
+        })
+
+        it('returns 400 for missing queryId', async () => {
+            const res = await request(app)
+                .post('/api/admin/db/explain')
+                .set(makeAdminHeaders(adminKp))
+                .send({})
+            expect(res.status).toBe(400)
+            expect(res.body.error).toBe('VALIDATION_ERROR')
+        })
+
+        it('returns 400 for invalid queryId', async () => {
+            const res = await request(app)
+                .post('/api/admin/db/explain')
+                .set(makeAdminHeaders(adminKp))
+                .send({ queryId: 'invalid_query' })
+            expect(res.status).toBe(400)
+            expect(res.body.error).toBe('VALIDATION_ERROR')
+        })
+
+        it('returns 200 with explain plan for valid admin and queryId', async () => {
+            const res = await request(app)
+                .post('/api/admin/db/explain')
+                .set(makeAdminHeaders(adminKp))
+                .send({ queryId: 'get_portfolio_count' })
+            expect(res.status).toBe(200)
+            expect(res.body.success).toBe(true)
+            expect(res.body.data.queryId).toBe('get_portfolio_count')
+            expect(res.body.data.explainPlan).toBeDefined()
+            expect(res.body.data.explainExecutionTimeMs).toBeDefined()
+            expect(res.body.data.queryExecutionTimeMs).toBeDefined()
+        })
+
+        it('includes estimated and actual row counts in response', async () => {
+            const res = await request(app)
+                .post('/api/admin/db/explain')
+                .set(makeAdminHeaders(adminKp))
+                .send({ queryId: 'get_all_portfolios' })
+            expect(res.status).toBe(200)
+            expect(res.body.data.estimatedRows).toBeDefined()
+            expect(res.body.data.actualRows).toBeDefined()
+            expect(res.body.data.rowCount).toBeDefined()
+        })
+
+        it('handles parameterized queries', async () => {
+            const res = await request(app)
+                .post('/api/admin/db/explain')
+                .set(makeAdminHeaders(adminKp))
+                .send({ queryId: 'get_portfolio_by_id', params: ['test-id'] })
+            expect(res.status).toBe(200)
+            expect(res.body.data.queryId).toBe('get_portfolio_by_id')
+        })
+    })
+
+    // ── GET /api/admin/db/queries ─────────────────────────────────────────────
+
+    describe('GET /api/admin/db/queries', () => {
+        it('returns 401 without admin headers', async () => {
+            const res = await request(app).get('/api/admin/db/queries')
+            expect(res.status).toBe(401)
+        })
+
+        it('returns 403 for a key not in ADMIN_PUBLIC_KEYS', async () => {
+            const res = await request(app)
+                .get('/api/admin/db/queries')
+                .set(makeAdminHeaders(nonAdminKp))
+            expect(res.status).toBe(403)
+        })
+
+        it('returns 200 with list of available queries for valid admin', async () => {
+            const res = await request(app)
+                .get('/api/admin/db/queries')
+                .set(makeAdminHeaders(adminKp))
+            expect(res.status).toBe(200)
+            expect(res.body.success).toBe(true)
+            expect(res.body.data.queries).toBeDefined()
+            expect(Array.isArray(res.body.data.queries)).toBe(true)
+            expect(res.body.data.queries.length).toBeGreaterThan(0)
+            expect(res.body.data.queries[0]).toHaveProperty('id')
+            expect(res.body.data.queries[0]).toHaveProperty('query')
+        })
+    })
+})
