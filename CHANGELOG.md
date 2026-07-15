@@ -100,6 +100,13 @@ Release changelog entries are generated into these sections:
 - **Breaking changes**: Include migration guides in release notes
 - **Security updates**: Follow [security disclosure policy](.github/SECURITY.md) if applicable
 
+## [1.4.0](https://github.com/Kayce10/StellarFlow/compare/stellar-portfolio-rebalancer-v1.3.0...stellar-portfolio-rebalancer-v1.4.0) (2026-07-15)
+
+
+### Features
+
+* rebrand to StellarFlow with new features - Rename project from Stellar Portfolio Rebalancer to StellarFlow - Update page title, package names, dashboard title, nav branding - Add PortfolioHealthScore widget (diversification, drift, freshness score) - Add MarketNewsFeed page with tag filtering and sentiment labels - Add YieldOptimizer page with APY-ranked Stellar yield strategies - Wire new pages into App routing (news + yield views) - Add News Feed and Yield tabs to Dashboard navigation - Update Landing hero, feature cards, and footer with StellarFlow branding ([55f2135](https://github.com/Kayce10/StellarFlow/commit/55f2135a5f7d7dedf0d52cf6f2344336c89aaddf))
+
 ## [Unreleased]
 
 ### Added
